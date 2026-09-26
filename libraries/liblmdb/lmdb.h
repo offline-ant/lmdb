@@ -58,7 +58,8 @@
  *	  Stale writers will be cleared automatically on most systems:
  *	  - Windows - automatic
  *	  - BSD, systems using SysV semaphores - automatic
- *	  - Linux, systems using POSIX mutexes with Robust option - automatic
+ *	  - Linux (open file description locks) - automatic
+ *	  - systems using POSIX mutexes with Robust option - automatic
  *	  Otherwise just make all programs using the database close it;
  *	  the lockfile is always reset on first open of the environment.
  *

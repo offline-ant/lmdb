@@ -199,6 +199,15 @@ typedef SSIZE_T	ssize_t;
 # define MDB_FDATASYNC		fsync
 #endif
 
+/* Linux locks with open file description locks, which the kernel owns:
+ * independent of the C library, so glibc, musl and bionic builds share
+ * a lock file, and released when their owner dies.
+ */
+#if defined(__linux__) && !(defined(MDB_USE_POSIX_MUTEX) || \
+	defined(MDB_USE_POSIX_SEM) || defined(MDB_USE_SYSV_SEM))
+# define MDB_USE_OFD_LOCK	1
+#endif
+
 /* NetBSD does not define union semun in sys/sem.h */
 #if defined(__NetBSD__) && !defined(_SEM_SEMUN_UNDEFINED)
 # define _SEM_SEMUN_UNDEFINED  1
@@ -220,13 +229,13 @@ union semun {
 	unsigned short *array;
 };
 #endif /* _SEM_SEMUN_UNDEFINED */
-#else
+#elif !defined(MDB_USE_OFD_LOCK)
 #define MDB_USE_POSIX_MUTEX	1
 #endif /* MDB_USE_POSIX_SEM */
 #endif /* !_WIN32 */
 
 #if defined(_WIN32) + defined(MDB_USE_POSIX_SEM) + defined(MDB_USE_SYSV_SEM) \
-	+ defined(MDB_USE_POSIX_MUTEX) != 1
+	+ defined(MDB_USE_OFD_LOCK) + defined(MDB_USE_POSIX_MUTEX) != 1
 # error "Ambiguous shared-lock implementation"
 #endif
 
@@ -334,7 +343,7 @@ union semun {
 #define	MDB_NO_ROOT		(MDB_LAST_ERRCODE + 10)
 #ifdef _WIN32
 #define MDB_OWNERDEAD	((int) WAIT_ABANDONED)
-#elif defined MDB_USE_SYSV_SEM
+#elif defined(MDB_USE_SYSV_SEM) || defined(MDB_USE_OFD_LOCK)
 #define MDB_OWNERDEAD	(MDB_LAST_ERRCODE + 11)
 #elif defined(MDB_USE_POSIX_MUTEX) && defined(EOWNERDEAD)
 #define MDB_OWNERDEAD	EOWNERDEAD	/**< #LOCK_MUTEX0() result if dead owner */
@@ -474,6 +483,68 @@ mdb_sem_wait(mdb_mutexref_t sem)
 
 #define mdb_mutex_consistent(mutex)	0
 
+#elif defined MDB_USE_OFD_LOCK
+
+	/** One byte of the lock file, locked with an open file description
+	 *	lock, plus a mutex for this process' threads: they share the lock
+	 *	file's description, so the file lock does not exclude them.
+	 *	The kernel drops the file lock when its owner dies. The shared
+	 *	\b locked flag then tells the next owner to repair.
+	 */
+typedef struct mdb_mutex {
+	int fd;
+	off_t off;
+	int *locked;
+	pthread_mutex_t threads;
+} mdb_mutex_t[1], *mdb_mutexref_t;
+
+	/** Lock bytes follow the pid lock bytes; Linux pids stay below 2^22. */
+#define MDB_OFD_LOCK_OFFSET	((off_t)1 << 30)
+
+#define LOCK_MUTEX0(mutex)		mdb_ofd_lock(mutex)
+#define UNLOCK_MUTEX(mutex)		mdb_ofd_unlock(mutex)
+
+static int
+mdb_ofd_fcntl(mdb_mutexref_t mutex, int cmd, short type)
+{
+	struct flock lock_info;
+	memset(&lock_info, 0, sizeof(lock_info));
+	lock_info.l_type = type;
+	lock_info.l_whence = SEEK_SET;
+	lock_info.l_start = mutex->off;
+	lock_info.l_len = 1;
+	while (fcntl(mutex->fd, cmd, &lock_info))
+		if (errno != EINTR)
+			return errno;
+	return 0;
+}
+
+static int
+mdb_ofd_lock(mdb_mutexref_t mutex)
+{
+	int rc = pthread_mutex_lock(&mutex->threads);
+	if (rc)
+		return rc;
+	rc = mdb_ofd_fcntl(mutex, F_OFD_SETLKW, F_WRLCK);
+	if (rc) {
+		pthread_mutex_unlock(&mutex->threads);
+		return rc;
+	}
+	rc = *mutex->locked ? MDB_OWNERDEAD : MDB_SUCCESS;
+	*mutex->locked = 1;
+	return rc;
+}
+
+static void
+mdb_ofd_unlock(mdb_mutexref_t mutex)
+{
+	*mutex->locked = 0;
+	mdb_ofd_fcntl(mutex, F_OFD_SETLK, F_UNLCK);
+	pthread_mutex_unlock(&mutex->threads);
+}
+
+#define mdb_mutex_consistent(mutex)	0
+
 #else	/* MDB_USE_POSIX_MUTEX: */
 	/** Shared mutex/semaphore as the original is stored.
 	 *
@@ -494,7 +565,7 @@ typedef pthread_mutex_t *mdb_mutexref_t;
 	/** Mark mutex-protected data as repaired, after death of previous owner.
 	 */
 #define mdb_mutex_consistent(mutex)	pthread_mutex_consistent(mutex)
-#endif	/* MDB_USE_POSIX_SEM || MDB_USE_SYSV_SEM */
+#endif	/* MDB_USE_POSIX_SEM || MDB_USE_SYSV_SEM || MDB_USE_OFD_LOCK */
 
 	/** Get the error code for the last failed system function.
 	 */
@@ -523,7 +594,7 @@ typedef pthread_mutex_t *mdb_mutexref_t;
 #define	Yu	MDB_PRIy(u)	/**< printf format for #mdb_size_t */
 #define	Yd	MDB_PRIy(d)	/**< printf format for 'signed #mdb_size_t' */
 
-#ifdef MDB_USE_SYSV_SEM
+#if defined(MDB_USE_SYSV_SEM) || defined(MDB_USE_OFD_LOCK)
 #define MNAME_LEN	(sizeof(int))
 #else
 #define MNAME_LEN	(sizeof(pthread_mutex_t))
@@ -917,6 +988,8 @@ typedef struct MDB_txbody {
 #elif defined(MDB_USE_SYSV_SEM)
 	int 	mtb_semid;
 	int		mtb_rlocked;
+#elif defined(MDB_USE_OFD_LOCK)
+	int		mtb_rlocked;
 #else
 		/** Mutex protecting access to this table.
 		 *	This is the reader table lock used with LOCK_MUTEX().
@@ -937,13 +1010,15 @@ typedef struct MDB_txninfo {
 #define mti_mutexid	mt1.mtb.mtb_mutexid
 #ifdef MDB_USE_SYSV_SEM
 #define	mti_semid	mt1.mtb.mtb_semid
+#endif
+#if defined(MDB_USE_SYSV_SEM) || defined(MDB_USE_OFD_LOCK)
 #define	mti_rlocked	mt1.mtb.mtb_rlocked
 #endif
 		char pad[(sizeof(MDB_txbody)+CACHELINE-1) & ~(CACHELINE-1)];
 	} mt1;
 #if !(defined(_WIN32) || defined(MDB_USE_POSIX_SEM))
 	union {
-#ifdef MDB_USE_SYSV_SEM
+#if defined(MDB_USE_SYSV_SEM) || defined(MDB_USE_OFD_LOCK)
 		int mt2_wlocked;
 #define mti_wlocked	mt2.mt2_wlocked
 #else
@@ -971,6 +1046,8 @@ typedef struct MDB_txninfo {
 # define MDB_LOCK_TYPE	(4 + ALIGNOF2(mdb_hash_t)/8 % 2)
 #elif defined MDB_USE_SYSV_SEM
 # define MDB_LOCK_TYPE	(8)
+#elif defined MDB_USE_OFD_LOCK
+# define MDB_LOCK_TYPE	(9)
 #elif defined MDB_USE_POSIX_MUTEX
 /* We do not know the inside of a POSIX mutex and how to check if mutexes
  * used by two executables are compatible. Just check alignment and size.
@@ -5036,6 +5113,9 @@ mdb_env_create(MDB_env **env)
 #elif defined MDB_USE_SYSV_SEM
 	e->me_rmutex->semid = -1;
 	e->me_wmutex->semid = -1;
+#elif defined MDB_USE_OFD_LOCK
+	pthread_mutex_init(&e->me_rmutex->threads, NULL);
+	pthread_mutex_init(&e->me_wmutex->threads, NULL);
 #endif
 	e->me_pid = getpid();
 	GET_PAGESIZE(e->me_os_psize);
@@ -6093,6 +6173,9 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
 		env->me_txns->mti_semid = semid;
 		env->me_txns->mti_rlocked = 0;
 		env->me_txns->mti_wlocked = 0;
+#elif defined(MDB_USE_OFD_LOCK)
+		env->me_txns->mti_rlocked = 0;
+		env->me_txns->mti_wlocked = 0;
 #else	/* MDB_USE_POSIX_MUTEX: */
 		pthread_mutexattr_t mattr;
 
@@ -6164,6 +6247,13 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
 	env->me_wmutex->semid = semid;
 	env->me_rmutex->semnum = 0;
 	env->me_wmutex->semnum = 1;
+	env->me_rmutex->locked = &env->me_txns->mti_rlocked;
+	env->me_wmutex->locked = &env->me_txns->mti_wlocked;
+#elif defined(MDB_USE_OFD_LOCK)
+	env->me_rmutex->fd = env->me_lfd;
+	env->me_wmutex->fd = env->me_lfd;
+	env->me_rmutex->off = MDB_OFD_LOCK_OFFSET;
+	env->me_wmutex->off = MDB_OFD_LOCK_OFFSET + 1;
 	env->me_rmutex->locked = &env->me_txns->mti_rlocked;
 	env->me_wmutex->locked = &env->me_txns->mti_wlocked;
 #endif
@@ -6601,6 +6691,10 @@ mdb_env_close(MDB_env *env)
 	mdb_env_close_active(env, 0);
 #if MDB_RPAGE_CACHE
 	free(env->me_enckey.mv_data);
+#endif
+#ifdef MDB_USE_OFD_LOCK
+	pthread_mutex_destroy(&env->me_rmutex->threads);
+	pthread_mutex_destroy(&env->me_wmutex->threads);
 #endif
 	free(env);
 }
