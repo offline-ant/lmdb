@@ -5061,6 +5061,13 @@ mdb_env_write_meta(MDB_txn *txn)
 #else
 retry_write:
 	rc = pwrite(mfd, ptr, len, off);
+#if defined(__APPLE__)
+	/* The SYNC fd does not reach the device here. A failed sync is a
+	 * failed write: the new meta must not be used.
+	 */
+	if (rc == len && mfd == env->me_mfd && MDB_FDATASYNC(env->me_mfd))
+		rc = -1;
+#endif
 #endif
 	if (rc != len) {
 		rc = rc < 0 ? ErrCode() : MDB_SHORT_WRITE;
@@ -5087,12 +5094,6 @@ fail:
 		env->me_flags |= MDB_FATAL_ERROR;
 		return rc;
 	}
-#if defined(__APPLE__)
-	if (mfd == env->me_mfd && MDB_FDATASYNC(env->me_mfd)) {
-		rc = ErrCode();
-		return rc;
-	}
-#endif
 	MDB_Invalidate(env, toggle * env->me_psize, env->me_psize);
 	/* MIPS has cache coherency issues, this is a no-op everywhere else */
 	CACHEFLUSH(env->me_map + off, len, DCACHE);
