@@ -197,7 +197,7 @@ typedef SSIZE_T	ssize_t;
 # define MDB_USE_SYSV_SEM	1
 # endif
 # if defined(__APPLE__)
-# define MDB_FDATASYNC(fd)		fcntl(fd, F_FULLFSYNC)
+# define MDB_FDATASYNC(fd)		mdb_fsync_barrier(fd)
 # else
 # define MDB_FDATASYNC		fsync
 # endif
@@ -649,6 +649,25 @@ static int mdb_mutex_failed(MDB_env *env, mdb_mutexref_t mutex, int rc);
 # define MDB_DSYNC	O_SYNC
 # endif
 #endif
+#endif
+
+#if defined(__APPLE__)
+/** Send a file's writes to the device ahead of every later write.
+ *	F_FULLFSYNC also flushes the device's whole cache, which costs
+ *	tens of milliseconds; F_BARRIERFSYNC only orders. A commit needs
+ *	only order: with a barrier after its pages and after its meta, a
+ *	power loss keeps whole earlier commits. A filesystem without the
+ *	call takes F_FULLFSYNC.
+ */
+static int
+mdb_fsync_barrier(int fd)
+{
+	if (!fcntl(fd, F_BARRIERFSYNC))
+		return 0;
+	if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)
+		return -1;
+	return fcntl(fd, F_FULLFSYNC);
+}
 #endif
 
 /** Function for flushing the data of a file. Define this to fsync
